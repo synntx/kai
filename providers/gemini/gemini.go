@@ -142,9 +142,10 @@ func (g *Gemini) Chat(model string, messages []llm.Message) (*llm.Response, erro
 			}
 
 			response.ToolCalls = append(response.ToolCalls, llm.ToolCall{
-				Name:         v.FunctionCall.Name,
-				Arguments:    args,
-				RawArguments: raw,
+				Name:             v.FunctionCall.Name,
+				Arguments:        args,
+				RawArguments:     raw,
+				ThoughtSignature: v.ThoughtSignature,
 			})
 		} else {
 			response.Content += v.Text
@@ -183,9 +184,10 @@ func (g *Gemini) Stream(model string, messages []llm.Message) iter.Seq2[*llm.Res
 						}
 
 						response.ToolCalls = append(response.ToolCalls, llm.ToolCall{
-							Name:         part.FunctionCall.Name,
-							Arguments:    args,
-							RawArguments: raw,
+							Name:             part.FunctionCall.Name,
+							Arguments:        args,
+							RawArguments:     raw,
+							ThoughtSignature: part.ThoughtSignature,
 						})
 					} else {
 						response.Content += part.Text
@@ -228,6 +230,27 @@ func convertMessagesToGenAiFormat(messages []llm.Message) []*genai.Content {
 			role = genai.RoleUser
 		case llm.RoleAssistant:
 			role = genai.RoleModel
+			if msg.Content != "" {
+				var toolMsg llm.ToolMessage
+				if err := json.Unmarshal([]byte(msg.Content), &toolMsg); err == nil && toolMsg.Type == "tool_invocation" {
+					var argsData map[string]any
+					if err := json.Unmarshal(toolMsg.Data, &argsData); err != nil {
+						argsData = map[string]any{}
+					}
+					parts = []*genai.Part{{
+						FunctionCall: &genai.FunctionCall{
+							Name: toolMsg.Name,
+							Args: argsData,
+						},
+						ThoughtSignature: toolMsg.ThoughtSignature,
+					}}
+					messagesChanged = append(messagesChanged, &genai.Content{
+						Role:  role,
+						Parts: parts,
+					})
+					continue
+				}
+			}
 		case llm.RoleTool:
 			role = genai.RoleUser
 			var toolMsg llm.ToolMessage

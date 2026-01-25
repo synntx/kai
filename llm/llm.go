@@ -55,15 +55,17 @@ type Schema struct {
 }
 
 type ToolCall struct {
-	Name         string          `json:"name"`
-	Arguments    map[string]any  `json:"arguments"`
-	RawArguments json.RawMessage `json:"raw_arguments,omitempty"`
+	Name             string          `json:"name"`
+	Arguments        map[string]any  `json:"arguments"`
+	RawArguments     json.RawMessage `json:"raw_arguments,omitempty"`
+	ThoughtSignature []byte          `json:"thought_signature,omitempty"` // Required for Gemini 3 models
 }
 
 type ToolMessage struct {
-	Type string          `json:"type"` // "tool_invocation" or "tool_result"
-	Name string          `json:"name"`
-	Data json.RawMessage `json:"data"` // arguments or result
+	Type             string          `json:"type"` // "tool_invocation" or "tool_result"
+	Name             string          `json:"name"`
+	Data             json.RawMessage `json:"data"`                        // arguments or result
+	ThoughtSignature []byte          `json:"thought_signature,omitempty"` // For Gemini 3 function calls
 }
 
 type Message struct {

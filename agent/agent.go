@@ -251,7 +251,21 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, modelOverride ...str
 		}
 
 		if len(resp.ToolCalls) == 0 {
+			if resp.Content != "" {
+				a.Messages = append(a.Messages, llm.Message{
+					Role:    llm.RoleAssistant,
+					Content: resp.Content,
+				})
+			}
 			return resp, nil
+		}
+
+		for _, tc := range resp.ToolCalls {
+			invocationMsg, err := llm.NewToolInvocationMessage(tc.Name, tc.Arguments, tc.ThoughtSignature)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create tool invocation message: %w", err)
+			}
+			a.Messages = append(a.Messages, invocationMsg)
 		}
 
 		if err := a.processToolCalls(ctx, resp.ToolCalls); err != nil {
@@ -295,7 +309,22 @@ func (a *Agent) Stream(ctx context.Context, userPrompt string, modelOverride ...
 			}
 
 			if fullResponse == nil || len(fullResponse.ToolCalls) == 0 {
+				if fullResponse != nil && fullResponse.Content != "" {
+					a.Messages = append(a.Messages, llm.Message{
+						Role:    llm.RoleAssistant,
+						Content: fullResponse.Content,
+					})
+				}
 				return
+			}
+
+			for _, tc := range fullResponse.ToolCalls {
+				invocationMsg, err := llm.NewToolInvocationMessage(tc.Name, tc.Arguments, tc.ThoughtSignature)
+				if err != nil {
+					yield(nil, fmt.Errorf("failed to create tool invocation message: %w", err))
+					return
+				}
+				a.Messages = append(a.Messages, invocationMsg)
 			}
 
 			if err := a.processToolCalls(ctx, fullResponse.ToolCalls); err != nil {
