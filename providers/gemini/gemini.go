@@ -229,7 +229,7 @@ func convertMessagesToGenAiFormat(messages []llm.Message) []*genai.Content {
 		case llm.RoleAssistant:
 			role = genai.RoleModel
 		case llm.RoleTool:
-			role = genai.RoleModel
+			role = genai.RoleUser
 			var toolMsg llm.ToolMessage
 			if err := json.Unmarshal([]byte(msg.Content), &toolMsg); err != nil {
 				fmt.Printf("Error parsing tool message: %v\n", err)
