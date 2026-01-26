@@ -66,6 +66,12 @@ func WithDynamic() Option {
 	}
 }
 
+func WithMaxIterations(i int) Option {
+	return func(c *AgentConfig) {
+		c.MaxTurns = i
+	}
+}
+
 func defaultAgentConfig() AgentConfig {
 	return AgentConfig{
 		Model:    "gemini-3-flash-preview",

@@ -24,6 +24,7 @@ type Gemini struct {
 	Temperature       float32
 	MaxOutputTokens   int32
 	SystemInstruction string
+	Backend           genai.Backend
 }
 
 type Option func(*Gemini)
@@ -74,6 +75,12 @@ func WithBaseURL(baseURL string) Option {
 	}
 }
 
+func WithBackend(backend genai.Backend) Option {
+	return func(g *Gemini) {
+		g.Backend = backend
+	}
+}
+
 func New(ctx context.Context, apiKey string, options ...Option) (*Gemini, error) {
 	g := &Gemini{
 		apiKey: apiKey,
@@ -84,12 +91,18 @@ func New(ctx context.Context, apiKey string, options ...Option) (*Gemini, error)
 	}
 
 	if g.Client == nil {
-		gclient, err := genai.NewClient(ctx, &genai.ClientConfig{
-			APIKey: apiKey,
+		genaiConfig := &genai.ClientConfig{
 			HTTPOptions: genai.HTTPOptions{
 				BaseURL: g.BaseURL,
 			},
-		})
+			Backend: g.Backend,
+		}
+
+		if g.Backend != genai.BackendVertexAI {
+			genaiConfig.APIKey = apiKey
+		}
+
+		gclient, err := genai.NewClient(ctx, genaiConfig)
 		if err != nil {
 			return nil, err
 		}
