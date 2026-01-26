@@ -5,9 +5,51 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"time"
 
 	"github.com/synntx/kai/llm"
 )
+
+type RetryConfig struct {
+	MaxRetries     int           // Max retry attempts (default: 3)
+	InitialBackoff time.Duration // Starting delay (default: 1s)
+	MaxBackoff     time.Duration // Cap on delay (default: 30s)
+	Multiplier     float64       // Backoff multiplier (default: 2.0)
+}
+
+type ErrorHandling struct {
+	RetryRateLimits   bool                           // Auto-retry on 429 (default: true)
+	RetryServerErrors bool                           // Auto-retry on 5xx (default: true)
+	RetryConfig       RetryConfig                    // Retry timing configuration
+	OnProviderError   func(*llm.ProviderError) error // Custom handler, return nil to continue retry logic
+}
+
+func defaultErrorHandling() ErrorHandling {
+	return ErrorHandling{
+		RetryRateLimits:   true,
+		RetryServerErrors: true,
+		RetryConfig: RetryConfig{
+			MaxRetries:     3,
+			InitialBackoff: time.Second,
+			MaxBackoff:     30 * time.Second,
+			Multiplier:     2.0,
+		},
+	}
+}
+
+func NoRetries() ErrorHandling {
+	return ErrorHandling{
+		RetryRateLimits:   false,
+		RetryServerErrors: false,
+	}
+}
+
+func RetryWithBackoff(maxRetries int, initialBackoff time.Duration) ErrorHandling {
+	eh := defaultErrorHandling()
+	eh.RetryConfig.MaxRetries = maxRetries
+	eh.RetryConfig.InitialBackoff = initialBackoff
+	return eh
+}
 
 type ToolFunc func(ctx context.Context, args map[string]any) (any, error)
 
@@ -15,6 +57,7 @@ type Hooks struct {
 	OnToolCall   func(name string, args map[string]any)
 	OnToolResult func(name string, result any, err error)
 	OnLog        func(level, msg string)
+	OnRetry      func(attempt int, err *llm.ProviderError, nextBackoff time.Duration) // Called before each retry
 }
 
 type AgentConfig struct {
@@ -24,6 +67,7 @@ type AgentConfig struct {
 	InitialMessages []llm.Message
 	Tools           []llm.Tool
 	Dynamic         bool
+	ErrorHandling   ErrorHandling
 }
 
 type Option func(*AgentConfig)
@@ -72,10 +116,17 @@ func WithMaxIterations(i int) Option {
 	}
 }
 
+func WithErrorHandling(eh ErrorHandling) Option {
+	return func(c *AgentConfig) {
+		c.ErrorHandling = eh
+	}
+}
+
 func defaultAgentConfig() AgentConfig {
 	return AgentConfig{
-		Model:    "gemini-3-flash-preview",
-		MaxTurns: 20,
+		Model:         "gemini-3-flash-preview",
+		MaxTurns:      20,
+		ErrorHandling: defaultErrorHandling(),
 	}
 }
 
@@ -165,6 +216,67 @@ func (a *Agent) log(level, msg string) {
 	}
 }
 
+func (a *Agent) callWithRetry(ctx context.Context, model string) (*llm.Response, error) {
+	cfg := a.Config.ErrorHandling
+	retries := 0
+	backoff := cfg.RetryConfig.InitialBackoff
+
+	for {
+		resp, err := a.Client.Chat(model, a.Messages)
+		if err == nil {
+			return resp, nil
+		}
+
+		provErr, ok := err.(*llm.ProviderError)
+		if !ok {
+			return nil, err
+		}
+
+		if cfg.OnProviderError != nil {
+			if handlerErr := cfg.OnProviderError(provErr); handlerErr != nil {
+				return nil, handlerErr
+			}
+		}
+
+		shouldRetry := false
+		if provErr.Code == llm.ErrRateLimited && cfg.RetryRateLimits {
+			shouldRetry = true
+			if provErr.RetryAfter > 0 {
+				backoff = provErr.RetryAfter
+			}
+		}
+		if provErr.Code == llm.ErrServerError && cfg.RetryServerErrors {
+			shouldRetry = true
+		}
+		if provErr.Code == llm.ErrNetwork && cfg.RetryServerErrors {
+			shouldRetry = true
+		}
+
+		if !shouldRetry || retries >= cfg.RetryConfig.MaxRetries {
+			return nil, provErr
+		}
+
+		if a.Config.Hooks.OnRetry != nil {
+			a.Config.Hooks.OnRetry(retries+1, provErr, backoff)
+		}
+
+		a.log("WARN", fmt.Sprintf("Provider error: %s, retrying in %v (attempt %d/%d)",
+			provErr.Code, backoff, retries+1, cfg.RetryConfig.MaxRetries))
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff):
+		}
+
+		retries++
+		backoff = time.Duration(float64(backoff) * cfg.RetryConfig.Multiplier)
+		if backoff > cfg.RetryConfig.MaxBackoff {
+			backoff = cfg.RetryConfig.MaxBackoff
+		}
+	}
+}
+
 func (a *Agent) processToolCalls(ctx context.Context, toolCalls []llm.ToolCall) error {
 	for _, toolCall := range toolCalls {
 		if a.Config.Hooks.OnToolCall != nil {
@@ -189,42 +301,40 @@ func (a *Agent) processToolCalls(ctx context.Context, toolCalls []llm.ToolCall) 
 
 			if !ok {
 				a.log("WARN", fmt.Sprintf("REJECTED: Tool '%s' is not active.", toolCall.Name))
-				errorMsg, _ := llm.NewToolResultMessage(toolCall.Name, map[string]string{
-					"error": fmt.Sprintf("Tool '%s' is not found in registry.", toolCall.Name),
-				})
+				toolErr := llm.ErrNotFoundf("tool '%s' not found in registry", toolCall.Name).
+					WithHint("Use manage_tools with 'list' command to see available tools")
+				errorMsg, _ := llm.NewToolErrorMessage(toolCall.Name, toolErr)
 				a.Messages = append(a.Messages, errorMsg)
 				if a.Config.Hooks.OnToolResult != nil {
-					a.Config.Hooks.OnToolResult(toolCall.Name, nil, fmt.Errorf("tool not active"))
+					a.Config.Hooks.OnToolResult(toolCall.Name, nil, toolErr)
 				}
 				continue
 			}
 		} else {
 			t, ok = a.Registry[toolCall.Name]
 			if !ok {
-				errorMsg, err := llm.NewToolResultMessage(toolCall.Name, map[string]string{
-					"error": fmt.Sprintf("Tool '%s' not found", toolCall.Name),
-				})
+				toolErr := llm.ErrNotFoundf("tool '%s' not found", toolCall.Name).
+					WithHint("Check available tools or verify the tool name")
+				errorMsg, err := llm.NewToolErrorMessage(toolCall.Name, toolErr)
 				if err != nil {
 					return fmt.Errorf("failed to create error message: %w", err)
 				}
 				a.Messages = append(a.Messages, errorMsg)
 				if a.Config.Hooks.OnToolResult != nil {
-					a.Config.Hooks.OnToolResult(toolCall.Name, nil, fmt.Errorf("tool not found"))
+					a.Config.Hooks.OnToolResult(toolCall.Name, nil, toolErr)
 				}
 				continue
 			}
 		}
 
-		result, err := t.Execute(ctx, toolCall.Arguments)
+		result, execErr := t.Execute(ctx, toolCall.Arguments)
 
 		if a.Config.Hooks.OnToolResult != nil {
-			a.Config.Hooks.OnToolResult(toolCall.Name, result, err)
+			a.Config.Hooks.OnToolResult(toolCall.Name, result, execErr)
 		}
 
-		if err != nil {
-			errorMsg, err := llm.NewToolResultMessage(toolCall.Name, map[string]string{
-				"error": err.Error(),
-			})
+		if execErr != nil {
+			errorMsg, err := llm.NewToolErrorMessageFromError(toolCall.Name, execErr)
 			if err != nil {
 				return fmt.Errorf("failed to create error message: %w", err)
 			}
@@ -232,7 +342,7 @@ func (a *Agent) processToolCalls(ctx context.Context, toolCalls []llm.ToolCall) 
 			continue
 		}
 
-		resultMsg, err := llm.NewToolResultMessage(toolCall.Name, result)
+		resultMsg, err := llm.NewToolSuccessMessage(toolCall.Name, result)
 		if err != nil {
 			return fmt.Errorf("failed to create tool result message: %w", err)
 		}
@@ -250,8 +360,7 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, modelOverride ...str
 	}
 
 	for i := 1; i <= a.Config.MaxTurns; i++ {
-
-		resp, err := a.Client.Chat(model, a.Messages)
+		resp, err := a.callWithRetry(ctx, model)
 		if err != nil {
 			return nil, fmt.Errorf("chat error: %w", err)
 		}
@@ -282,6 +391,89 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, modelOverride ...str
 	return nil, fmt.Errorf("reached to the max iterations")
 }
 
+func (a *Agent) streamWithRetry(ctx context.Context, model string, yield func(*llm.Response, error) bool) (*llm.Response, error) {
+	cfg := a.Config.ErrorHandling
+	retries := 0
+	backoff := cfg.RetryConfig.InitialBackoff
+
+	for {
+		var fullResponse *llm.Response
+		var streamErr error
+
+		nextStream := a.Client.Stream(model, a.Messages)
+
+		for resp, err := range nextStream {
+			if err != nil {
+				streamErr = err
+				break
+			}
+
+			if fullResponse == nil {
+				fullResponse = resp
+			} else {
+				fullResponse.Content += resp.Content
+				fullResponse.ToolCalls = append(fullResponse.ToolCalls, resp.ToolCalls...)
+			}
+
+			if !yield(resp, nil) {
+				return fullResponse, nil
+			}
+		}
+
+		if streamErr == nil {
+			return fullResponse, nil
+		}
+
+		provErr, ok := streamErr.(*llm.ProviderError)
+		if !ok {
+			return nil, streamErr
+		}
+
+		if cfg.OnProviderError != nil {
+			if handlerErr := cfg.OnProviderError(provErr); handlerErr != nil {
+				return nil, handlerErr
+			}
+		}
+
+		shouldRetry := false
+		if provErr.Code == llm.ErrRateLimited && cfg.RetryRateLimits {
+			shouldRetry = true
+			if provErr.RetryAfter > 0 {
+				backoff = provErr.RetryAfter
+			}
+		}
+		if provErr.Code == llm.ErrServerError && cfg.RetryServerErrors {
+			shouldRetry = true
+		}
+		if provErr.Code == llm.ErrNetwork && cfg.RetryServerErrors {
+			shouldRetry = true
+		}
+
+		if !shouldRetry || retries >= cfg.RetryConfig.MaxRetries {
+			return nil, provErr
+		}
+
+		if a.Config.Hooks.OnRetry != nil {
+			a.Config.Hooks.OnRetry(retries+1, provErr, backoff)
+		}
+
+		a.log("WARN", fmt.Sprintf("Stream error: %s, retrying in %v (attempt %d/%d)",
+			provErr.Code, backoff, retries+1, cfg.RetryConfig.MaxRetries))
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff):
+		}
+
+		retries++
+		backoff = time.Duration(float64(backoff) * cfg.RetryConfig.Multiplier)
+		if backoff > cfg.RetryConfig.MaxBackoff {
+			backoff = cfg.RetryConfig.MaxBackoff
+		}
+	}
+}
+
 func (a *Agent) Stream(ctx context.Context, userPrompt string, modelOverride ...string) iter.Seq2[*llm.Response, error] {
 	return func(yield func(*llm.Response, error) bool) {
 		a.Messages = append(a.Messages, llm.Message{Role: llm.RoleUser, Content: userPrompt})
@@ -292,26 +484,10 @@ func (a *Agent) Stream(ctx context.Context, userPrompt string, modelOverride ...
 		}
 
 		for i := 1; i <= a.Config.MaxTurns; i++ {
-			var fullResponse *llm.Response
-
-			nextStream := a.Client.Stream(model, a.Messages)
-
-			for resp, err := range nextStream {
-				if err != nil {
-					yield(nil, fmt.Errorf("stream error: %w", err))
-					return
-				}
-
-				if fullResponse == nil {
-					fullResponse = resp
-				} else {
-					fullResponse.Content += resp.Content
-					fullResponse.ToolCalls = append(fullResponse.ToolCalls, resp.ToolCalls...)
-				}
-
-				if !yield(resp, nil) {
-					return
-				}
+			fullResponse, err := a.streamWithRetry(ctx, model, yield)
+			if err != nil {
+				yield(nil, fmt.Errorf("stream error: %w", err))
+				return
 			}
 
 			if fullResponse == nil || len(fullResponse.ToolCalls) == 0 {

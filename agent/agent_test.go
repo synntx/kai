@@ -262,7 +262,7 @@ func TestAgent_ExecuteToolsWithDynamicToolsWrongToolName(t *testing.T) {
 
 	foundWrongTool := false
 	for _, msg := range agent.Messages {
-		if msg.Role == llm.RoleTool && strings.Contains(msg.Content, "Tool 'wrong_tool' is not found in registry.") {
+		if msg.Role == llm.RoleTool && strings.Contains(msg.Content, "tool 'wrong_tool' not found in registry") {
 			t.Log(msg.Content)
 			foundWrongTool = true
 		}

@@ -248,7 +248,7 @@ func TestGeminiToolResult(t *testing.T) {
 
 	var foundFunctionResponse *genai.FunctionResponse
 	for _, content := range mc.CapturedContents {
-		if content.Role == genai.RoleModel {
+		if content.Role == genai.RoleUser {
 			for _, part := range content.Parts {
 				if part.FunctionResponse != nil {
 					foundFunctionResponse = part.FunctionResponse

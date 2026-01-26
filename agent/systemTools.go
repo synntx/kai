@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/synntx/kai/llm"
 )
@@ -36,38 +35,44 @@ func (t *ToolManager) Parameters() *llm.Schema {
 }
 
 func (t *ToolManager) Execute(ctx context.Context, args map[string]any) (any, error) {
-	command, ok := args["command"].(string)
-	if !ok {
-		return nil, fmt.Errorf("command is required")
+	a := llm.Args(args)
+
+	command, err := a.String("command")
+	if err != nil {
+		return nil, err
 	}
 
 	switch command {
 	case "list":
 		tools := t.agent.ListAvailableTools()
-		return map[string]any{
-			"available_tools": tools,
-		}, nil
+		return llm.SuccessWithData(map[string]any{"available_tools": tools}), nil
+
 	case "add":
-		name, ok := args["tool_name"].(string)
-		if !ok || name == "" {
-			return nil, fmt.Errorf("tool_name is required for 'add' command")
+		name, err := a.String("tool_name")
+		if err != nil {
+			return nil, err.(*llm.ToolError).WithHint("Provide the name of a tool from the registry")
+		}
+		if _, exists := t.agent.Registry[name]; !exists {
+			return nil, llm.ErrNotFoundf("tool '%s' not in registry", name).
+				WithHint("Use 'list' command to see available tools")
 		}
 		if err := t.agent.AddTool(name); err != nil {
-			return nil, err
+			return nil, llm.ErrInternalf("failed to add tool: %v", err)
 		}
-		return map[string]string{"status": "success", "message": fmt.Sprintf("Tool '%s' added", name)}, nil
+		return llm.Successf("Tool '%s' added", name), nil
 
 	case "remove":
-		name, ok := args["tool_name"].(string)
-		if !ok || name == "" {
-			return nil, fmt.Errorf("tool_name is required for 'remove' command")
+		name, err := a.String("tool_name")
+		if err != nil {
+			return nil, err.(*llm.ToolError).WithHint("Provide the name of an active tool to remove")
 		}
 		if err := t.agent.RemoveTool(name); err != nil {
-			return nil, err
+			return nil, llm.ErrInternalf("failed to remove tool: %v", err)
 		}
-		return map[string]string{"status": "success", "message": fmt.Sprintf("Tool '%s' removed", name)}, nil
+		return llm.Successf("Tool '%s' removed", name), nil
 
 	default:
-		return nil, fmt.Errorf("unknown command: %s", command)
+		return nil, llm.ErrInvalidArgsf("unknown command: %s", command).
+			WithHint("Valid commands are: add, remove, list")
 	}
 }

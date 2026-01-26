@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"strings"
+	"time"
 
 	"github.com/synntx/kai/llm"
 	"google.golang.org/genai"
@@ -37,6 +39,39 @@ type ToolResponse struct {
 type GenAIClient interface {
 	GenerateContent(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error)
 	GenerateContentStream(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error]
+}
+
+func classifyError(err error) *llm.ProviderError {
+	if err == nil {
+		return nil
+	}
+
+	msg := err.Error()
+	msgLower := strings.ToLower(msg)
+
+	if strings.Contains(msg, "429") || strings.Contains(msgLower, "quota") ||
+		strings.Contains(msgLower, "rate limit") || strings.Contains(msgLower, "resource exhausted") {
+		return llm.NewProviderError(llm.ErrRateLimited, msg).WithRetryAfter(5 * time.Second)
+	}
+
+	if strings.Contains(msg, "401") || strings.Contains(msg, "403") ||
+		strings.Contains(msgLower, "api key") || strings.Contains(msgLower, "unauthorized") ||
+		strings.Contains(msgLower, "permission denied") {
+		return llm.NewProviderError(llm.ErrAuthFailed, msg)
+	}
+
+	if strings.Contains(msg, "500") || strings.Contains(msg, "502") ||
+		strings.Contains(msg, "503") || strings.Contains(msg, "504") ||
+		strings.Contains(msgLower, "internal server error") {
+		return llm.NewProviderError(llm.ErrServerError, msg)
+	}
+
+	if strings.Contains(msgLower, "timeout") || strings.Contains(msgLower, "connection") ||
+		strings.Contains(msgLower, "network") || strings.Contains(msgLower, "dial") {
+		return llm.NewProviderError(llm.ErrNetwork, msg)
+	}
+
+	return llm.NewProviderError(llm.ErrInvalidReq, msg)
 }
 
 func WithTemperature(t float32) Option {
@@ -132,11 +167,14 @@ func (g *Gemini) buildConfig() *genai.GenerateContentConfig {
 func (g *Gemini) Chat(model string, messages []llm.Message) (*llm.Response, error) {
 	ctx := context.Background()
 
-	r, err := g.Client.GenerateContent(ctx, model, convertMessagesToGenAiFormat(messages), g.buildConfig())
+	contents, err := convertMessagesToGenAiFormat(messages)
 	if err != nil {
-		return &llm.Response{
-			Content: "",
-		}, err
+		return nil, fmt.Errorf("failed to convert messages: %w", err)
+	}
+
+	r, err := g.Client.GenerateContent(ctx, model, contents, g.buildConfig())
+	if err != nil {
+		return nil, classifyError(err)
 	}
 
 	response := &llm.Response{}
@@ -171,12 +209,19 @@ func (g *Gemini) Chat(model string, messages []llm.Message) (*llm.Response, erro
 func (g *Gemini) Stream(model string, messages []llm.Message) iter.Seq2[*llm.Response, error] {
 	ctx := context.Background()
 
-	respStream := g.Client.GenerateContentStream(ctx, model, convertMessagesToGenAiFormat(messages), g.buildConfig())
+	contents, err := convertMessagesToGenAiFormat(messages)
+	if err != nil {
+		return func(yield func(*llm.Response, error) bool) {
+			yield(nil, fmt.Errorf("failed to convert messages: %w", err))
+		}
+	}
+
+	respStream := g.Client.GenerateContentStream(ctx, model, contents, g.buildConfig())
 
 	return func(yield func(*llm.Response, error) bool) {
 		for resp, err := range respStream {
 			if err != nil {
-				yield(nil, err)
+				yield(nil, classifyError(err))
 				return
 			}
 
@@ -219,7 +264,7 @@ func (g *Gemini) SetTools(tools []llm.Tool) {
 	g.Tools = convertToolsToGenAI(tools)
 }
 
-func convertMessagesToGenAiFormat(messages []llm.Message) []*genai.Content {
+func convertMessagesToGenAiFormat(messages []llm.Message) ([]*genai.Content, error) {
 	messagesChanged := make([]*genai.Content, 0, len(messages))
 	for _, msg := range messages {
 		parts := make([]*genai.Part, 0)
@@ -268,14 +313,12 @@ func convertMessagesToGenAiFormat(messages []llm.Message) []*genai.Content {
 			role = genai.RoleUser
 			var toolMsg llm.ToolMessage
 			if err := json.Unmarshal([]byte(msg.Content), &toolMsg); err != nil {
-				fmt.Printf("Error parsing tool message: %v\n", err)
-				continue
+				return nil, fmt.Errorf("failed to parse tool message: %w", err)
 			}
 
 			if toolMsg.Type == "tool_result" {
 				var resultData map[string]any
 				if err := json.Unmarshal(toolMsg.Data, &resultData); err != nil {
-					fmt.Printf("Error parsing tool result data: %v\n", err)
 					resultData = map[string]any{"raw": string(toolMsg.Data)}
 				}
 
@@ -287,8 +330,7 @@ func convertMessagesToGenAiFormat(messages []llm.Message) []*genai.Content {
 				}}
 			}
 		default:
-			fmt.Printf("Not supported role: %s", msg.Role)
-			continue
+			return nil, fmt.Errorf("unsupported role: %s", msg.Role)
 		}
 
 		if len(parts) > 0 {
@@ -299,7 +341,7 @@ func convertMessagesToGenAiFormat(messages []llm.Message) []*genai.Content {
 		}
 	}
 
-	return messagesChanged
+	return messagesChanged, nil
 }
 
 func convertToolsToGenAI(tools []llm.Tool) []*genai.Tool {
