@@ -1,6 +1,8 @@
 package llm
 
-import "encoding/json"
+import (
+	"encoding/json"
+)
 
 type ToolErrorResponse struct {
 	Success   bool      `json:"success"`
@@ -23,7 +25,7 @@ func NewToolErrorMessage(name string, toolErr *ToolError) (Message, error) {
 		Retryable: toolErr.Retryable,
 		Hint:      toolErr.Hint,
 	}
-	return NewToolResultMessage(name, resp)
+	return NewToolResultMessage(name, "", resp)
 }
 
 func NewToolErrorMessageFromError(name string, err error) (Message, error) {
@@ -42,58 +44,26 @@ func NewToolSuccessMessage(name string, data any) (Message, error) {
 		Success: true,
 		Data:    data,
 	}
-	return NewToolResultMessage(name, resp)
+	return NewToolResultMessage(name, "", resp)
 }
 
-func NewToolResultMessage(name string, result any) (Message, error) {
+func NewToolResultMessage(name string, callID string, result any) (Message, error) {
 	resultData, err := json.Marshal(result)
 	if err != nil {
 		return Message{}, err
 	}
 
-	toolMsg := ToolMessage{
-		Type: "tool_result",
-		Name: name,
-		Data: resultData,
-	}
-
-	content, err := json.Marshal(toolMsg)
-	if err != nil {
-		return Message{}, err
-	}
-
 	return Message{
-		Role:    RoleTool,
-		Content: string(content),
+		Role:       RoleTool,
+		ToolName:   name,
+		ToolCallID: callID,
+		Content:    string(resultData),
 	}, nil
 }
 
-func ParseToolMessage(content string) (*ToolMessage, error) {
-	var msg ToolMessage
-	err := json.Unmarshal([]byte(content), &msg)
-	return &msg, err
-}
-
-func NewToolInvocationMessage(name string, args map[string]any, thoughtSignature []byte) (Message, error) {
-	argsData, err := json.Marshal(args)
-	if err != nil {
-		return Message{}, err
-	}
-
-	toolMsg := ToolMessage{
-		Type:             "tool_invocation",
-		Name:             name,
-		Data:             argsData,
-		ThoughtSignature: thoughtSignature,
-	}
-
-	content, err := json.Marshal(toolMsg)
-	if err != nil {
-		return Message{}, err
-	}
-
+func NewToolInvocationMessage(call ToolCall) Message {
 	return Message{
-		Role:    RoleAssistant,
-		Content: string(content),
-	}, nil
+		Role:      RoleAssistant,
+		ToolCalls: []ToolCall{call},
+	}
 }

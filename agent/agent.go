@@ -56,7 +56,7 @@ type ToolFunc func(ctx context.Context, args map[string]any) (any, error)
 type Hooks struct {
 	OnToolCall   func(name string, args map[string]any)
 	OnToolResult func(name string, result any, err error)
-	OnLog        func(level, msg string)
+	OnLog        func(level, msg string) // Deprecated: use AgentConfig.Logger
 	OnRetry      func(attempt int, err *llm.ProviderError, nextBackoff time.Duration) // Called before each retry
 }
 
@@ -68,6 +68,7 @@ type AgentConfig struct {
 	Tools           []llm.Tool
 	Dynamic         bool
 	ErrorHandling   ErrorHandling
+	Logger          Logger
 }
 
 type Option func(*AgentConfig)
@@ -122,11 +123,18 @@ func WithErrorHandling(eh ErrorHandling) Option {
 	}
 }
 
+func WithLogger(l Logger) Option {
+	return func(c *AgentConfig) {
+		c.Logger = l
+	}
+}
+
 func defaultAgentConfig() AgentConfig {
 	return AgentConfig{
 		Model:         "gemini-3-flash-preview",
 		MaxTurns:      20,
 		ErrorHandling: defaultErrorHandling(),
+		Logger:        &defaultLogger{},
 	}
 }
 
@@ -206,13 +214,31 @@ func (a *Agent) ListAvailableTools() []string {
 	return names
 }
 
-func (a *Agent) log(level, msg string) {
+func (a *Agent) log(level string, msg string) {
+	a.logWithAttrs(level, msg, nil)
+}
+
+func (a *Agent) logWithAttrs(levelStr string, msg string, attrs map[string]any) {
+	var level LogLevel
+	switch levelStr {
+	case "DEBUG":
+		level = LevelDebug
+	case "INFO":
+		level = LevelInfo
+	case "WARN":
+		level = LevelWarn
+	case "ERROR", "CRITICAL":
+		level = LevelError
+	default:
+		level = LevelInfo
+	}
+
+	if a.Config.Logger != nil {
+		a.Config.Logger.Log(level, msg, attrs)
+	}
+
 	if a.Config.Hooks.OnLog != nil {
-		a.Config.Hooks.OnLog(level, msg)
-	} else {
-		if level == "CRITICAL" || level == "ERROR" {
-			fmt.Printf("[%s] %s\n", level, msg)
-		}
+		a.Config.Hooks.OnLog(levelStr, msg)
 	}
 }
 
@@ -260,8 +286,12 @@ func (a *Agent) callWithRetry(ctx context.Context, model string) (*llm.Response,
 			a.Config.Hooks.OnRetry(retries+1, provErr, backoff)
 		}
 
-		a.log("WARN", fmt.Sprintf("Provider error: %s, retrying in %v (attempt %d/%d)",
-			provErr.Code, backoff, retries+1, cfg.RetryConfig.MaxRetries))
+		a.logWithAttrs("WARN", "Provider error, retrying", map[string]any{
+			"code":    provErr.Code,
+			"backoff": backoff,
+			"attempt": retries + 1,
+			"max":     cfg.RetryConfig.MaxRetries,
+		})
 
 		select {
 		case <-ctx.Done():
@@ -281,9 +311,11 @@ func (a *Agent) processToolCalls(ctx context.Context, toolCalls []llm.ToolCall) 
 	for _, toolCall := range toolCalls {
 		if a.Config.Hooks.OnToolCall != nil {
 			a.Config.Hooks.OnToolCall(toolCall.Name, toolCall.Arguments)
-		} else {
-			fmt.Printf("   --> [Agent] LLM requested tool: %s | Args: %+v\n", toolCall.Name, toolCall.Arguments)
 		}
+		a.logWithAttrs("INFO", "Executing tool", map[string]any{
+			"tool": toolCall.Name,
+			"args": toolCall.Arguments,
+		})
 
 		var t llm.Tool
 		var ok bool
@@ -365,22 +397,14 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, modelOverride ...str
 			return nil, fmt.Errorf("chat error: %w", err)
 		}
 
-		if len(resp.ToolCalls) == 0 {
-			if resp.Content != "" {
-				a.Messages = append(a.Messages, llm.Message{
-					Role:    llm.RoleAssistant,
-					Content: resp.Content,
-				})
-			}
-			return resp, nil
-		}
+		a.Messages = append(a.Messages, llm.Message{
+			Role:      llm.RoleAssistant,
+			Content:   resp.Content,
+			ToolCalls: resp.ToolCalls,
+		})
 
-		for _, tc := range resp.ToolCalls {
-			invocationMsg, err := llm.NewToolInvocationMessage(tc.Name, tc.Arguments, tc.ThoughtSignature)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create tool invocation message: %w", err)
-			}
-			a.Messages = append(a.Messages, invocationMsg)
+		if len(resp.ToolCalls) == 0 {
+			return resp, nil
 		}
 
 		if err := a.processToolCalls(ctx, resp.ToolCalls); err != nil {
@@ -457,8 +481,12 @@ func (a *Agent) streamWithRetry(ctx context.Context, model string, yield func(*l
 			a.Config.Hooks.OnRetry(retries+1, provErr, backoff)
 		}
 
-		a.log("WARN", fmt.Sprintf("Stream error: %s, retrying in %v (attempt %d/%d)",
-			provErr.Code, backoff, retries+1, cfg.RetryConfig.MaxRetries))
+		a.logWithAttrs("WARN", "Stream error, retrying", map[string]any{
+			"code":    provErr.Code,
+			"backoff": backoff,
+			"attempt": retries + 1,
+			"max":     cfg.RetryConfig.MaxRetries,
+		})
 
 		select {
 		case <-ctx.Done():
@@ -500,13 +528,14 @@ func (a *Agent) Stream(ctx context.Context, userPrompt string, modelOverride ...
 				return
 			}
 
-			for _, tc := range fullResponse.ToolCalls {
-				invocationMsg, err := llm.NewToolInvocationMessage(tc.Name, tc.Arguments, tc.ThoughtSignature)
-				if err != nil {
-					yield(nil, fmt.Errorf("failed to create tool invocation message: %w", err))
-					return
-				}
-				a.Messages = append(a.Messages, invocationMsg)
+		a.Messages = append(a.Messages, llm.Message{
+			Role:      llm.RoleAssistant,
+			Content:   fullResponse.Content,
+			ToolCalls: fullResponse.ToolCalls,
+		})
+
+		if len(fullResponse.ToolCalls) == 0 {
+			return
 			}
 
 			if err := a.processToolCalls(ctx, fullResponse.ToolCalls); err != nil {
