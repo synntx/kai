@@ -61,17 +61,13 @@ type ToolCall struct {
 	ThoughtSignature []byte          `json:"thought_signature,omitempty"` // Required for Gemini 3 models
 }
 
-type ToolMessage struct {
-	Type             string          `json:"type"` // "tool_invocation" or "tool_result"
-	Name             string          `json:"name"`
-	Data             json.RawMessage `json:"data"`                        // arguments or result
-	ThoughtSignature []byte          `json:"thought_signature,omitempty"` // For Gemini 3 function calls
-}
-
 type Message struct {
-	Role    Role    `json:"role,omitempty"`
-	Content string  `json:"content,omitempty"` // Tool Call data can be in content itself
-	Images  []Image `json:"images,omitempty"`
+	Role       Role       `json:"role,omitempty"`
+	Content    string     `json:"content,omitempty"` // Text content or tool result
+	Images     []Image    `json:"images,omitempty"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+	ToolName   string     `json:"tool_name,omitempty"`
 }
 
 type Response struct {

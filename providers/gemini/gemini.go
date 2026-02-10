@@ -278,56 +278,45 @@ func convertMessagesToGenAiFormat(messages []llm.Message) ([]*genai.Content, err
 			})
 		}
 
-		if msg.Content != "" {
-			parts = append(parts, &genai.Part{Text: msg.Content})
-		}
-
 		var role string
 		switch msg.Role {
 		case llm.RoleUser:
 			role = genai.RoleUser
+			if msg.Content != "" {
+				parts = append(parts, &genai.Part{Text: msg.Content})
+			}
 		case llm.RoleAssistant:
 			role = genai.RoleModel
 			if msg.Content != "" {
-				var toolMsg llm.ToolMessage
-				if err := json.Unmarshal([]byte(msg.Content), &toolMsg); err == nil && toolMsg.Type == "tool_invocation" {
-					var argsData map[string]any
-					if err := json.Unmarshal(toolMsg.Data, &argsData); err != nil {
-						argsData = map[string]any{}
-					}
-					parts = []*genai.Part{{
-						FunctionCall: &genai.FunctionCall{
-							Name: toolMsg.Name,
-							Args: argsData,
-						},
-						ThoughtSignature: toolMsg.ThoughtSignature,
-					}}
-					messagesChanged = append(messagesChanged, &genai.Content{
-						Role:  role,
-						Parts: parts,
-					})
-					continue
-				}
+				parts = append(parts, &genai.Part{Text: msg.Content})
+			}
+			for _, tc := range msg.ToolCalls {
+				parts = append(parts, &genai.Part{
+					FunctionCall: &genai.FunctionCall{
+						Name: tc.Name,
+						Args: tc.Arguments,
+					},
+					ThoughtSignature: tc.ThoughtSignature,
+				})
 			}
 		case llm.RoleTool:
-			role = genai.RoleUser
-			var toolMsg llm.ToolMessage
-			if err := json.Unmarshal([]byte(msg.Content), &toolMsg); err != nil {
-				return nil, fmt.Errorf("failed to parse tool message: %w", err)
+			role = genai.RoleUser // Gemini expects tool results from RoleUser
+			var resultData map[string]any
+			if err := json.Unmarshal([]byte(msg.Content), &resultData); err != nil {
+				resultData = map[string]any{"result": msg.Content}
 			}
 
-			if toolMsg.Type == "tool_result" {
-				var resultData map[string]any
-				if err := json.Unmarshal(toolMsg.Data, &resultData); err != nil {
-					resultData = map[string]any{"raw": string(toolMsg.Data)}
-				}
-
-				parts = []*genai.Part{{
-					FunctionResponse: &genai.FunctionResponse{
-						Name:     toolMsg.Name,
-						Response: resultData,
-					},
-				}}
+			parts = append(parts, &genai.Part{
+				FunctionResponse: &genai.FunctionResponse{
+					Name:     msg.ToolName,
+					Response: resultData,
+				},
+			})
+		case llm.RoleSystem:
+			// Gemini handles system instructions in config, but if they appear in history:
+			role = genai.RoleUser
+			if msg.Content != "" {
+				parts = append(parts, &genai.Part{Text: msg.Content})
 			}
 		default:
 			return nil, fmt.Errorf("unsupported role: %s", msg.Role)

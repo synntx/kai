@@ -234,7 +234,7 @@ func TestGeminiToolResult(t *testing.T) {
 	}
 
 	toolResult := map[string]string{"temperature": "25°C", "condition": "Sunny"}
-	resultMsg, _ := llm.NewToolResultMessage("get_weather", toolResult)
+	resultMsg, _ := llm.NewToolResultMessage("get_weather", "", toolResult)
 
 	messages := []llm.Message{
 		{Role: llm.RoleUser, Content: "What's the weather?"},
@@ -387,23 +387,24 @@ func TestGeminiMultipleToolCalls(t *testing.T) {
 	}
 }
 
-func TestParseToolMessage(t *testing.T) {
+func TestStructuredToolMessage(t *testing.T) {
 	result := map[string]string{
 		"temperature": "25°C",
 		"condition":   "Sunny",
 	}
 
-	msg, err := llm.NewToolResultMessage("get_weather", result)
+	msg, err := llm.NewToolResultMessage("get_weather", "call_123", result)
 	if err != nil {
 		t.Fatalf("Failed to create message: %v", err)
 	}
 
-	parsed, err := llm.ParseToolMessage(msg.Content)
-	if err != nil {
-		t.Fatalf("Failed to parse message: %v", err)
+	if msg.Role != llm.RoleTool {
+		t.Errorf("Expected role 'tool', got '%s'", msg.Role)
 	}
-
-	if parsed.Type != "tool_result" {
-		t.Errorf("Expected type 'tool_result', got '%s'", parsed.Type)
+	if msg.ToolName != "get_weather" {
+		t.Errorf("Expected tool name 'get_weather', got '%s'", msg.ToolName)
+	}
+	if msg.ToolCallID != "call_123" {
+		t.Errorf("Expected call ID 'call_123', got '%s'", msg.ToolCallID)
 	}
 }

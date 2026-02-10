@@ -126,6 +126,27 @@ func TestAgent_ExecuteTools(t *testing.T) {
 	if res.Content != expectedResponse {
 		t.Errorf("Expected response to be %s, got %s", expectedResponse, res.Content)
 	}
+
+	// Verify structured messages
+	foundInvocation := false
+	foundResult := false
+	for _, msg := range agent.Messages {
+		if msg.Role == llm.RoleAssistant && len(msg.ToolCalls) > 0 {
+			if msg.ToolCalls[0].Name == "weather_tool" {
+				foundInvocation = true
+			}
+		}
+		if msg.Role == llm.RoleTool && msg.ToolName == "weather_tool" {
+			foundResult = true
+		}
+	}
+
+	if !foundInvocation {
+		t.Error("Did not find structured tool invocation in message history")
+	}
+	if !foundResult {
+		t.Error("Did not find structured tool result in message history")
+	}
 }
 
 func TestAgent_ExecuteToolsWithDynamicTools(t *testing.T) {
